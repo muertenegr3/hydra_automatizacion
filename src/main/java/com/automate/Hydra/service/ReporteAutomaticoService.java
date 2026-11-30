@@ -1,0 +1,427 @@
+package com.automate.Hydra.service;
+
+import com.automate.Hydra.client.PacienteClient;
+import com.automate.Hydra.client.SecurityClient;
+import com.automate.Hydra.dto.BpmItem;
+import com.automate.Hydra.dto.GeoItem;
+import com.automate.Hydra.dto.PacienteResumen;
+import com.automate.Hydra.dto.ReporteAutomaticoDia;
+import com.automate.Hydra.dto.ReporteAutomaticoDisponible;
+import com.automate.Hydra.dto.ReporteAutomaticoPaciente;
+import com.automate.Hydra.exception.NoDataException;
+import tools.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.http.MediaType;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Genera y publica los reportes automáticos diarios en Supabase Storage.
+ *
+ * El servicio es stateless: obtiene los pacientes desde hydra-crud, los datos
+ * de BPM/geolocalización desde sus APIs y guarda únicamente PDFs + un
+ * manifest.json en el bucket configurado.
+ */
+@Service
+public class ReporteAutomaticoService {
+
+    private static final Logger log = LoggerFactory.getLogger(ReporteAutomaticoService.class);
+    private static final ZoneId ZONA_CHILE = ZoneId.of("America/Santiago");
+    private static final String PREFIJO_POR_DEFECTO = "reportes";
+    private static final int LARGO_MAXIMO_ERROR = 500;
+
+    private final PacienteClient pacienteClient;
+    private final ReporteService reporteService;
+    private final PdfReportService pdfReportService;
+    private final ReportStorageService storage;
+    private final SecurityClient securityClient;
+    private final ObjectMapper objectMapper;
+    private final boolean enabled;
+    private final String prefijo;
+    private final int defaultDays;
+    private final int maxDays;
+
+    public ReporteAutomaticoService(
+            PacienteClient pacienteClient,
+            ReporteService reporteService,
+            PdfReportService pdfReportService,
+            ReportStorageService storage,
+            SecurityClient securityClient,
+            ObjectMapper objectMapper,
+            @Value("${hydra.reportes.automaticos.enabled:true}") boolean enabled,
+            @Value("${hydra.reportes.automaticos.prefix:reportes}") String prefijo,
+            @Value("${hydra.reportes.default-days:14}") int defaultDays,
+            @Value("${hydra.reportes.max-days:90}") int maxDays) {
+        this.pacienteClient = pacienteClient;
+        this.reporteService = reporteService;
+        this.pdfReportService = pdfReportService;
+        this.storage = storage;
+        this.securityClient = securityClient;
+        this.objectMapper = objectMapper;
+        this.enabled = enabled;
+        this.prefijo = normalizarPrefijo(prefijo);
+        this.defaultDays = Math.max(1, defaultDays);
+        this.maxDays = Math.max(this.defaultDays, maxDays);
+    }
+
+    /**
+     * Job principal: todos los días a las 02:00 de Chile genera el reporte
+     * completo del día anterior.
+     */
+    @Scheduled(cron = "0 0 2 * * *", zone = "America/Santiago")
+    public void generarReporteDiario() {
+        ejecutarAyer("job diario");
+    }
+
+    /**
+     * Reintento preventivo si el job de las 02:00 no alcanzó a escribir el
+     * manifest (por ejemplo, por un reinicio o una caída temporal).
+     */
+    @Scheduled(cron = "0 0 4 * * *", zone = "America/Santiago")
+    public void reintentarReporteDiario() {
+        ejecutarAyer("reintento");
+    }
+
+    /**
+     * Si Render reinicia el servicio después de las 02:00, se recupera el
+     * reporte pendiente del día anterior.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void recuperarReportePendienteAlIniciar() {
+        ejecutarAyer("recuperación al iniciar");
+    }
+
+    public synchronized ReporteAutomaticoDia generarDia(LocalDate fecha, boolean forzar) {
+        Objects.requireNonNull(fecha, "La fecha del reporte es obligatoria");
+
+        if (!storage.configurado()) {
+            throw new IllegalStateException(
+                    "Supabase Storage no está configurado. Revise SUPABASE_S3_*");
+        }
+
+        String manifestKey = manifestKey(fecha);
+        if (!forzar && storage.existe(manifestKey)) {
+            ReporteAutomaticoDia existente = leerManifest(fecha);
+            if (existente != null && sinErrores(existente)) {
+                log.info("El reporte automático {} ya existe; se omite", fecha);
+                return existente;
+            }
+            if (existente != null) {
+                log.warn("El reporte automático {} tiene errores; se regenera", fecha);
+            }
+        }
+
+        log.info("Generando reporte automático para {} (forzar={})", fecha, forzar);
+        List<PacienteResumen> pacientes = pacienteClient.listar();
+        if (pacientes.isEmpty()) {
+            throw new IllegalStateException(
+                    "No se obtuvieron pacientes desde hydra-crud; no se publica un reporte vacío");
+        }
+
+        List<ReporteAutomaticoPaciente> reportes = new ArrayList<>(pacientes.size());
+
+        for (PacienteResumen paciente : pacientes) {
+            reportes.add(generarPaciente(fecha, paciente));
+        }
+
+        ReporteAutomaticoDia dia = new ReporteAutomaticoDia(
+                fecha,
+                LocalDateTime.now(ZONA_CHILE),
+                reportes.size(),
+                reportes);
+
+        try {
+            byte[] manifest = objectMapper.writerWithDefaultPrettyPrinter()
+                    .writeValueAsBytes(dia);
+            storage.subir(manifestKey, manifest, MediaType.APPLICATION_JSON_VALUE);
+        } catch (Exception ex) {
+            throw new IllegalStateException(
+                    "No se pudo guardar el manifest del reporte " + fecha, ex);
+        }
+
+        log.info("Reporte automático {} generado para {} pacientes", fecha, reportes.size());
+        return dia;
+    }
+
+    public List<ReporteAutomaticoDisponible> listar(
+            String runP, LocalDate desde, LocalDate hasta) {
+        validarRunP(runP);
+        if (!storage.configurado()) {
+            log.warn("No se pueden listar reportes automáticos: Storage no configurado");
+            return List.of();
+        }
+
+        Rango rango = resolverRango(desde, hasta);
+        String runHash = hashRun(runP);
+        List<ReporteAutomaticoDisponible> disponibles = new ArrayList<>();
+
+        for (LocalDate fecha = rango.hasta();
+                !fecha.isBefore(rango.desde());
+                fecha = fecha.minusDays(1)) {
+
+            ReporteAutomaticoDia dia = leerManifest(fecha);
+            if (dia == null || dia.reportes() == null) {
+                continue;
+            }
+
+            LocalDate fechaReporte = fecha;
+            dia.reportes().stream()
+                    .filter(reporte -> runHash.equals(reporte.runHash()))
+                    .findFirst()
+                    .ifPresent(reporte -> disponibles.add(new ReporteAutomaticoDisponible(
+                            fechaReporte,
+                            dia.generadoEn(),
+                            reporte.nombre(),
+                            reporte.bpmKey() != null,
+                            reporte.geolocalizacionKey() != null,
+                            reporte.error())));
+        }
+
+        return disponibles;
+    }
+
+    public byte[] descargar(String runP, LocalDate fecha, String tipo) {
+        validarRunP(runP);
+        Objects.requireNonNull(fecha, "La fecha del reporte es obligatoria");
+
+        if (!storage.configurado()) {
+            throw new IllegalStateException(
+                    "Supabase Storage no está configurado. Revise SUPABASE_S3_*");
+        }
+
+        String tipoNormalizado = tipo == null ? "" : tipo.trim().toLowerCase();
+        if (!tipoNormalizado.equals("bpm") && !tipoNormalizado.equals("geolocalizacion")) {
+            throw new IllegalArgumentException("Tipo de reporte inválido: " + tipo);
+        }
+
+        ReporteAutomaticoDia dia = leerManifest(fecha);
+        if (dia == null || dia.reportes() == null) {
+            throw new NoDataException("No hay reporte automático para la fecha " + fecha);
+        }
+
+        String runHash = hashRun(runP);
+        ReporteAutomaticoPaciente reporte = dia.reportes().stream()
+                .filter(item -> runHash.equals(item.runHash()))
+                .findFirst()
+                .orElseThrow(() -> new NoDataException(
+                        "No hay reporte automático para el paciente en la fecha " + fecha));
+
+        String key = tipoNormalizado.equals("bpm")
+                ? reporte.bpmKey()
+                : reporte.geolocalizacionKey();
+
+        if (key == null || !storage.existe(key)) {
+            throw new NoDataException(
+                    "El reporte de " + tipoNormalizado + " no está disponible para " + fecha);
+        }
+
+        return storage.descargar(key);
+    }
+
+    private void ejecutarAyer(String origen) {
+        if (!enabled) {
+            log.debug("Reportes automáticos deshabilitados; se omite {}", origen);
+            return;
+        }
+
+        if (!storage.configurado()) {
+            log.warn("Reportes automáticos habilitados, pero Supabase Storage no está configurado");
+            return;
+        }
+
+        LocalDate ayer = LocalDate.now(ZONA_CHILE).minusDays(1);
+        try {
+            generarDia(ayer, false);
+        } catch (Exception ex) {
+            log.error("Falló la generación del reporte automático {} ({})",
+                    ayer, origen, ex);
+        }
+    }
+
+    private ReporteAutomaticoPaciente generarPaciente(
+            LocalDate fecha, PacienteResumen paciente) {
+
+        String runP = paciente.runP().trim();
+        String runHash = hashRun(runP);
+        String nombre = paciente.nombreCompleto();
+        String runVisible = securityClient.desencriptar(runP);
+        List<String> errores = new ArrayList<>();
+
+        String bpmEstado = "OK";
+        List<BpmItem> bpm;
+        try {
+            bpm = reporteService.obtenerBpm(runP, fecha, fecha).stream()
+                    .filter(item -> item.fecha() != null
+                            && fecha.equals(item.fecha().toLocalDate()))
+                    .toList();
+            if (bpm.isEmpty()) {
+                bpmEstado = "SIN_DATOS";
+            }
+        } catch (Exception ex) {
+            bpm = List.of();
+            bpmEstado = "ERROR";
+            errores.add("BPM: " + mensaje(ex));
+            log.warn("No se pudo obtener BPM de {} para {}: {}", nombre, fecha, mensaje(ex));
+        }
+
+        String geoEstado = "OK";
+        List<GeoItem> geo;
+        try {
+            geo = reporteService.obtenerGeo(runP, fecha, fecha).stream()
+                    .filter(item -> item.fechaLocal() != null
+                            && fecha.equals(item.fechaLocal()))
+                    .toList();
+            if (geo.isEmpty()) {
+                geoEstado = "SIN_DATOS";
+            }
+        } catch (Exception ex) {
+            geo = List.of();
+            geoEstado = "ERROR";
+            errores.add("Geolocalización: " + mensaje(ex));
+            log.warn("No se pudo obtener geolocalización de {} para {}: {}",
+                    nombre, fecha, mensaje(ex));
+        }
+
+        String bpmKey = null;
+        try {
+            byte[] pdf = pdfReportService.generarBpm(bpm, nombre, runVisible, fecha, fecha);
+            bpmKey = bpmKey(fecha, runHash);
+            storage.subir(bpmKey, pdf, MediaType.APPLICATION_PDF_VALUE);
+        } catch (Exception ex) {
+            bpmKey = null;
+            bpmEstado = "ERROR";
+            errores.add("PDF BPM: " + mensaje(ex));
+            log.error("No se pudo generar/subir el PDF BPM de {} para {}", nombre, fecha, ex);
+        }
+
+        String geoKey = null;
+        try {
+            byte[] pdf = pdfReportService.generarGeolocalizacion(
+                    geo, nombre, runVisible, fecha, fecha);
+            geoKey = geolocalizacionKey(fecha, runHash);
+            storage.subir(geoKey, pdf, MediaType.APPLICATION_PDF_VALUE);
+        } catch (Exception ex) {
+            geoKey = null;
+            geoEstado = "ERROR";
+            errores.add("PDF Geolocalización: " + mensaje(ex));
+            log.error("No se pudo generar/subir el PDF de geolocalización de {} para {}",
+                    nombre, fecha, ex);
+        }
+
+        return new ReporteAutomaticoPaciente(
+                runHash,
+                nombre,
+                bpmKey,
+                geoKey,
+                bpmEstado,
+                geoEstado,
+                errores.isEmpty() ? null : String.join("; ", errores));
+    }
+
+    private ReporteAutomaticoDia leerManifest(LocalDate fecha) {
+        if (!storage.configurado()) {
+            return null;
+        }
+
+        String key = manifestKey(fecha);
+        if (!storage.existe(key)) {
+            return null;
+        }
+
+        try {
+            return objectMapper.readValue(storage.descargar(key), ReporteAutomaticoDia.class);
+        } catch (Exception ex) {
+            log.error("No se pudo leer el manifest del reporte {}", fecha, ex);
+            return null;
+        }
+    }
+
+    private boolean sinErrores(ReporteAutomaticoDia dia) {
+        return dia.reportes() == null
+                || dia.reportes().stream().allMatch(reporte -> reporte.error() == null);
+    }
+
+    private Rango resolverRango(LocalDate desde, LocalDate hasta) {
+        LocalDate fechaHasta = hasta != null ? hasta : LocalDate.now(ZONA_CHILE);
+        LocalDate fechaDesde = desde != null
+                ? desde
+                : fechaHasta.minusDays(defaultDays - 1L);
+
+        if (fechaDesde.isAfter(fechaHasta)) {
+            throw new IllegalArgumentException("La fecha 'desde' no puede ser mayor que 'hasta'");
+        }
+
+        long dias = ChronoUnit.DAYS.between(fechaDesde, fechaHasta) + 1;
+        if (dias > maxDays) {
+            throw new IllegalArgumentException(
+                    "El rango máximo permitido es de " + maxDays + " días");
+        }
+
+        return new Rango(fechaDesde, fechaHasta);
+    }
+
+    private String manifestKey(LocalDate fecha) {
+        return prefijo + "/diarios/" + fecha + "/manifest.json";
+    }
+
+    private String bpmKey(LocalDate fecha, String runHash) {
+        return prefijo + "/diarios/" + fecha + "/" + runHash + "/bpm.pdf";
+    }
+
+    private String geolocalizacionKey(LocalDate fecha, String runHash) {
+        return prefijo + "/diarios/" + fecha + "/" + runHash + "/geolocalizacion.pdf";
+    }
+
+    private String hashRun(String runP) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(runP.trim().getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("No se pudo calcular el hash del RUN", ex);
+        }
+    }
+
+    private void validarRunP(String runP) {
+        if (runP == null || runP.isBlank()) {
+            throw new IllegalArgumentException("El parámetro 'runP' es obligatorio");
+        }
+    }
+
+    private String normalizarPrefijo(String valor) {
+        if (valor == null || valor.isBlank()) {
+            return PREFIJO_POR_DEFECTO;
+        }
+        String limpio = valor.trim().replaceAll("^/+|/+$", "");
+        return limpio.isBlank() ? PREFIJO_POR_DEFECTO : limpio;
+    }
+
+    private String mensaje(Throwable ex) {
+        String mensaje = ex.getMessage();
+        if (mensaje == null || mensaje.isBlank()) {
+            mensaje = ex.getClass().getSimpleName();
+        }
+        return mensaje.length() > LARGO_MAXIMO_ERROR
+                ? mensaje.substring(0, LARGO_MAXIMO_ERROR)
+                : mensaje;
+    }
+
+    private record Rango(LocalDate desde, LocalDate hasta) {
+    }
+}
