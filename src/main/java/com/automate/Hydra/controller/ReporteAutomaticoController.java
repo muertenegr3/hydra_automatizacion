@@ -81,6 +81,20 @@ public class ReporteAutomaticoController {
         return reporteAutomaticoService.generarDia(fechaReporte, forzar);
     }
 
+    /**
+     * Genera datos.json/PDFs para un rango de fechas. Útil antes de borrar
+     * tablas de origen, para que el dashboard histórico pueda leer desde Storage.
+     */
+    @PostMapping("/backfill")
+    public List<ReporteAutomaticoDia> backfill(
+            @RequestParam(required = false)
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate desde,
+            @RequestParam(required = false)
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate hasta,
+            @RequestParam(defaultValue = "false") boolean forzar) {
+        return reporteAutomaticoService.backfill(desde, hasta, forzar);
+    }
+
     private void validarRunP(String runP) {
         if (runP == null || runP.isBlank()) {
             throw new IllegalArgumentException("El parámetro 'runP' es obligatorio");

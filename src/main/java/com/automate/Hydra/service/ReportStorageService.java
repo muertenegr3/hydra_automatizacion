@@ -17,6 +17,7 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import java.net.URI;
+import java.util.Optional;
 
 /**
  * Acceso a Supabase Storage mediante su API S3 compatible.
@@ -90,6 +91,24 @@ public class ReportStorageService {
                         .key(key)
                         .build())
                 .asByteArray();
+    }
+
+    public Optional<byte[]> descargarOpcional(String key) {
+        if (!configurado()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.ofNullable(descargar(key));
+        } catch (NoSuchKeyException ex) {
+            return Optional.empty();
+        } catch (S3Exception ex) {
+            if (ex.statusCode() == 404) {
+                return Optional.empty();
+            }
+            throw ex;
+        } catch (IllegalStateException ex) {
+            return Optional.empty();
+        }
     }
 
     public boolean existe(String key) {

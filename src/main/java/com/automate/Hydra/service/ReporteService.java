@@ -5,6 +5,7 @@ import com.automate.Hydra.client.GeoClient;
 import com.automate.Hydra.dto.BpmItem;
 import com.automate.Hydra.dto.BpmPreview;
 import com.automate.Hydra.dto.DashboardResponse;
+import com.automate.Hydra.dto.DatosReporteDia;
 import com.automate.Hydra.dto.GeoItem;
 import com.automate.Hydra.dto.GeoPreview;
 import com.automate.Hydra.dto.PacienteInfo;
@@ -12,29 +13,52 @@ import com.automate.Hydra.dto.Periodo;
 import com.automate.Hydra.dto.PreviewResponse;
 import com.automate.Hydra.dto.Resumen;
 import com.automate.Hydra.dto.Series;
+import com.automate.Hydra.util.ReporteHash;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class ReporteService {
 
+    private static final Logger log = LoggerFactory.getLogger(ReporteService.class);
+
     private final BpmClient bpmClient;
     private final GeoClient geoClient;
+    private final ReportStorageService storage;
+    private final ObjectMapper objectMapper;
     private final int previewLimit;
+    private final String prefijo;
+    // Sin caché persistente: los datos.json se regeneran con backfill/forzar y el
+    // dashboard debe reflejar el último snapshot disponible en Storage.
 
     public ReporteService(
             BpmClient bpmClient,
             GeoClient geoClient,
-            @Value("${hydra.reportes.preview-limit:200}") int previewLimit) {
+            ReportStorageService storage,
+            ObjectMapper objectMapper,
+            @Value("${hydra.reportes.preview-limit:200}") int previewLimit,
+            @Value("${hydra.reportes.automaticos.prefix:reportes}") String prefijo) {
         this.bpmClient = bpmClient;
         this.geoClient = geoClient;
+        this.storage = storage;
+        this.objectMapper = objectMapper;
         this.previewLimit = Math.max(1, previewLimit);
+        this.prefijo = normalizarPrefijo(prefijo);
     }
 
     public DatosReporte cargar(String runP, LocalDate desde, LocalDate hasta) {
@@ -63,7 +87,7 @@ public class ReporteService {
             LocalDate hasta,
             String nombrePaciente,
             String runVisible) {
-        DatosReporte datos = cargar(runP, desde, hasta);
+        DatosDashboard datos = cargarDashboard(runP, desde, hasta);
         GeoItem ultima = datos.geolocalizacion().isEmpty()
                 ? null
                 : datos.geolocalizacion().get(0);
@@ -71,9 +95,13 @@ public class ReporteService {
         return new DashboardResponse(
                 paciente(nombrePaciente, runVisible),
                 new Periodo(desde, hasta),
-                resumen(datos),
+                resumen(new DatosReporte(datos.bpm(), datos.geolocalizacion())),
                 new Series(datos.bpm(), datos.geolocalizacion()),
-                ultima);
+                ultima,
+                datos.fuenteDatos(),
+                datos.diasDesdeStorage(),
+                datos.diasDesdeApi(),
+                datos.diasSinRespaldo());
     }
 
     public PreviewResponse preview(
@@ -92,6 +120,119 @@ public class ReporteService {
                 new Periodo(desde, hasta),
                 new BpmPreview(datos.bpm().size(), bpmPreview),
                 new GeoPreview(datos.geolocalizacion().size(), geoPreview));
+    }
+
+    private DatosDashboard cargarDashboard(String runP, LocalDate desde, LocalDate hasta) {
+        if (!storage.configurado()) {
+            DatosReporte datos = cargar(runP, desde, hasta);
+            int dias = (int) (hasta.toEpochDay() - desde.toEpochDay() + 1);
+            return new DatosDashboard(datos.bpm(), datos.geolocalizacion(), "api", 0, dias, 0);
+        }
+
+        String runHash = ReporteHash.sha256(runP);
+        List<BpmItem> bpmStorage = new ArrayList<>();
+        List<GeoItem> geoStorage = new ArrayList<>();
+        Set<LocalDate> diasConStorage = new HashSet<>();
+
+        for (LocalDate fecha = desde; !fecha.isAfter(hasta); fecha = fecha.plusDays(1)) {
+            LocalDate diaActual = fecha;
+            Optional<DatosReporteDia> datosDia = leerDatosDia(diaActual, runHash);
+            if (datosDia.isEmpty()) {
+                continue;
+            }
+            DatosReporteDia dia = datosDia.get();
+            diasConStorage.add(diaActual);
+            bpmStorage.addAll(dia.bpm().stream()
+                    .filter(item -> item.fecha() != null && diaActual.equals(item.fecha().toLocalDate()))
+                    .toList());
+            geoStorage.addAll(dia.geolocalizacion().stream()
+                    .filter(item -> item.fechaLocal() != null && diaActual.equals(item.fechaLocal()))
+                    .toList());
+        }
+
+        int totalDias = (int) (hasta.toEpochDay() - desde.toEpochDay() + 1);
+        int diasStorage = diasConStorage.size();
+        int diasFaltantes = totalDias - diasStorage;
+
+        List<BpmItem> bpm = new ArrayList<>(bpmStorage);
+        List<GeoItem> geo = new ArrayList<>(geoStorage);
+        int diasApi = 0;
+
+        if (diasFaltantes > 0) {
+            try {
+                DatosReporte vivo = cargar(runP, desde, hasta);
+                for (BpmItem item : vivo.bpm()) {
+                    LocalDate fecha = item.fecha() == null ? null : item.fecha().toLocalDate();
+                    if (fecha != null && !diasConStorage.contains(fecha)
+                            && !fecha.isBefore(desde) && !fecha.isAfter(hasta)) {
+                        bpm.add(item);
+                    }
+                }
+                for (GeoItem item : vivo.geolocalizacion()) {
+                    LocalDate fecha = item.fechaLocal();
+                    if (fecha != null && !diasConStorage.contains(fecha)
+                            && !fecha.isBefore(desde) && !fecha.isAfter(hasta)) {
+                        geo.add(item);
+                    }
+                }
+                diasApi = diasFaltantes;
+            } catch (Exception ex) {
+                log.warn("No se pudo completar dashboard desde APIs de origen; se usa solo Storage", ex);
+            }
+        }
+
+        bpm.sort(Comparator.comparing(BpmItem::fecha, Comparator.nullsLast(Comparator.reverseOrder())));
+        geo.sort(Comparator.comparing(
+                GeoItem::fechaLocal,
+                Comparator.nullsLast(Comparator.reverseOrder())));
+
+        int diasSinRespaldo = Math.max(0, totalDias - diasStorage - diasApi);
+
+        String fuente;
+        if (diasStorage == 0) {
+            fuente = "api";
+        } else if (diasSinRespaldo == 0 && diasApi == 0) {
+            fuente = "storage";
+        } else {
+            fuente = "mixta";
+        }
+
+        return new DatosDashboard(bpm, geo, fuente, diasStorage, diasApi, diasSinRespaldo);
+    }
+
+    private Optional<DatosReporteDia> leerDatosDia(LocalDate fecha, String runHash) {
+        String key = datosKey(fecha, runHash);
+        try {
+            Optional<byte[]> contenido = storage.descargarOpcional(key);
+            if (contenido.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(objectMapper.readValue(contenido.get(), DatosReporteDia.class));
+        } catch (Exception ex) {
+            log.warn("No se pudo leer datos históricos {}: {}", key, ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private String datosKey(LocalDate fecha, String runHash) {
+        return prefijo + "/diarios/" + fecha + "/" + runHash + "/datos.json";
+    }
+
+    private String normalizarPrefijo(String valor) {
+        if (valor == null || valor.isBlank()) {
+            return "reportes";
+        }
+        String limpio = valor.trim().replaceAll("^/+|/+$", "");
+        return limpio.isBlank() ? "reportes" : limpio;
+    }
+
+    private record DatosDashboard(
+            List<BpmItem> bpm,
+            List<GeoItem> geolocalizacion,
+            String fuenteDatos,
+            int diasDesdeStorage,
+            int diasDesdeApi,
+            int diasSinRespaldo) {
     }
 
     public Resumen resumen(DatosReporte datos) {

@@ -3,12 +3,14 @@ package com.automate.Hydra.service;
 import com.automate.Hydra.client.PacienteClient;
 import com.automate.Hydra.client.SecurityClient;
 import com.automate.Hydra.dto.BpmItem;
+import com.automate.Hydra.dto.DatosReporteDia;
 import com.automate.Hydra.dto.GeoItem;
 import com.automate.Hydra.dto.PacienteResumen;
 import com.automate.Hydra.dto.ReporteAutomaticoDia;
 import com.automate.Hydra.dto.ReporteAutomaticoDisponible;
 import com.automate.Hydra.dto.ReporteAutomaticoPaciente;
 import com.automate.Hydra.exception.NoDataException;
+import com.automate.Hydra.util.ReporteHash;
 import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,14 +22,11 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 
@@ -118,12 +117,12 @@ public class ReporteAutomaticoService {
         String manifestKey = manifestKey(fecha);
         if (!forzar && storage.existe(manifestKey)) {
             ReporteAutomaticoDia existente = leerManifest(fecha);
-            if (existente != null && sinErrores(existente)) {
+            if (existente != null && sinErrores(existente) && datosCompletos(fecha, existente)) {
                 log.info("El reporte automático {} ya existe; se omite", fecha);
                 return existente;
             }
             if (existente != null) {
-                log.warn("El reporte automático {} tiene errores; se regenera", fecha);
+                log.info("El reporte automático {} existe pero falta datos.json o tiene errores; se regenera", fecha);
             }
         }
 
@@ -234,6 +233,25 @@ public class ReporteAutomaticoService {
         return storage.descargar(key);
     }
 
+    public List<ReporteAutomaticoDia> backfill(LocalDate desde, LocalDate hasta, boolean forzar) {
+        Rango rango = resolverRango(desde, hasta);
+        List<ReporteAutomaticoDia> resultados = new ArrayList<>();
+        for (LocalDate fecha = rango.desde(); !fecha.isAfter(rango.hasta()); fecha = fecha.plusDays(1)) {
+            try {
+                resultados.add(generarDia(fecha, forzar));
+            } catch (Exception ex) {
+                log.error("Falló el backfill del reporte automático {}", fecha, ex);
+                resultados.add(new ReporteAutomaticoDia(
+                        fecha,
+                        LocalDateTime.now(ZONA_CHILE),
+                        0,
+                        List.of(new ReporteAutomaticoPaciente(
+                                null, "BACKFILL", null, null, "ERROR", "ERROR", mensaje(ex)))));
+            }
+        }
+        return resultados;
+    }
+
     private void ejecutarAyer(String origen) {
         if (!enabled) {
             log.debug("Reportes automáticos deshabilitados; se omite {}", origen);
@@ -298,6 +316,21 @@ public class ReporteAutomaticoService {
                     nombre, fecha, mensaje(ex));
         }
 
+        try {
+            DatosReporteDia datos = new DatosReporteDia(
+                    DatosReporteDia.VERSION_ACTUAL,
+                    fecha,
+                    runHash,
+                    LocalDateTime.now(ZONA_CHILE),
+                    bpm,
+                    geo);
+            byte[] json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(datos);
+            storage.subir(datosKey(fecha, runHash), json, MediaType.APPLICATION_JSON_VALUE);
+        } catch (Exception ex) {
+            errores.add("Datos JSON: " + mensaje(ex));
+            log.error("No se pudo generar/subir datos.json de {} para {}", nombre, fecha, ex);
+        }
+
         String bpmKey = null;
         try {
             byte[] pdf = pdfReportService.generarBpm(bpm, nombre, runVisible, fecha, fecha);
@@ -357,6 +390,15 @@ public class ReporteAutomaticoService {
                 || dia.reportes().stream().allMatch(reporte -> reporte.error() == null);
     }
 
+    private boolean datosCompletos(LocalDate fecha, ReporteAutomaticoDia dia) {
+        if (dia.reportes() == null || dia.reportes().isEmpty()) {
+            return false;
+        }
+        return dia.reportes().stream()
+                .filter(r -> r.runHash() != null && !r.runHash().isBlank())
+                .allMatch(r -> storage.existe(datosKey(fecha, r.runHash())));
+    }
+
     private Rango resolverRango(LocalDate desde, LocalDate hasta) {
         LocalDate fechaHasta = hasta != null ? hasta : LocalDate.now(ZONA_CHILE);
         LocalDate fechaDesde = desde != null
@@ -388,14 +430,12 @@ public class ReporteAutomaticoService {
         return prefijo + "/diarios/" + fecha + "/" + runHash + "/geolocalizacion.pdf";
     }
 
+    private String datosKey(LocalDate fecha, String runHash) {
+        return prefijo + "/diarios/" + fecha + "/" + runHash + "/datos.json";
+    }
+
     private String hashRun(String runP) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(runP.trim().getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(hash);
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("No se pudo calcular el hash del RUN", ex);
-        }
+        return ReporteHash.sha256(runP);
     }
 
     private void validarRunP(String runP) {

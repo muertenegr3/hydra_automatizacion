@@ -1,13 +1,17 @@
 package com.automate.Hydra.service;
 
+import com.automate.Hydra.client.BpmClient;
+import com.automate.Hydra.client.GeoClient;
 import com.automate.Hydra.client.PacienteClient;
 import com.automate.Hydra.client.SecurityClient;
 import com.automate.Hydra.dto.BpmItem;
+import com.automate.Hydra.dto.DashboardResponse;
 import com.automate.Hydra.dto.GeoItem;
 import com.automate.Hydra.dto.PacienteResumen;
 import com.automate.Hydra.dto.ReporteAutomaticoDia;
 import com.automate.Hydra.dto.ReporteAutomaticoDisponible;
 import com.automate.Hydra.exception.NoDataException;
+import com.automate.Hydra.util.ReporteHash;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import tools.jackson.databind.ObjectMapper;
@@ -88,6 +92,8 @@ class ReporteAutomaticoServiceTest {
         assertNotNull(dia.reportes().get(0).bpmKey());
         assertNotNull(dia.reportes().get(0).geolocalizacionKey());
         assertTrue(storage.existe("reportes/diarios/2026-11-28/manifest.json"));
+        String hash = ReporteHash.sha256(RUN_P);
+        assertTrue(storage.existe("reportes/diarios/2026-11-28/" + hash + "/datos.json"));
 
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<BpmItem>> bpmCaptor =
@@ -183,6 +189,71 @@ class ReporteAutomaticoServiceTest {
         assertEquals("SIN_DATOS", dia.reportes().get(0).geolocalizacionEstado());
         assertTrue(dia.reportes().get(0).error().contains("BPM"));
         assertNotNull(dia.reportes().get(0).bpmKey());
+    }
+
+    @Test
+    void dashboardUsaDatosJsonDeStorageSinConsultarApisDeOrigen() throws Exception {
+        BpmClient bpmClient = mock(BpmClient.class);
+        GeoClient geoClient = mock(GeoClient.class);
+        InMemoryStorage storage = new InMemoryStorage();
+        ObjectMapper objectMapper = new ObjectMapper();
+
+        String runHash = ReporteHash.sha256(RUN_P);
+        LocalDate fecha = FECHA;
+        var datos = new com.automate.Hydra.dto.DatosReporteDia(
+                1,
+                fecha,
+                runHash,
+                FECHA.atTime(2, 0),
+                List.of(new BpmItem(1L, RUN_P, 75, 98, FECHA.atTime(8, 0))),
+                List.of(new GeoItem(1L, RUN_P, FECHA.toString(), LocalTime.of(8, 5), -33.45, -70.66)));
+        byte[] json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(datos);
+        storage.subir("reportes/diarios/2026-11-28/" + runHash + "/datos.json", json, "application/json");
+
+        ReporteService reporteService = new ReporteService(
+                bpmClient, geoClient, storage, objectMapper, 200, "reportes");
+
+        DashboardResponse dashboard = reporteService.dashboard(
+                RUN_P, FECHA, FECHA, "Ana", "12.345.678-9");
+
+        assertEquals("storage", dashboard.fuenteDatos());
+        assertEquals(1, dashboard.diasDesdeStorage());
+        assertEquals(0, dashboard.diasDesdeApi());
+        assertEquals(0, dashboard.diasSinRespaldo());
+        assertEquals(1, dashboard.series().bpm().size());
+        assertEquals(75, dashboard.series().bpm().get(0).valorBpm());
+        assertEquals(1, dashboard.series().geolocalizacion().size());
+        verify(bpmClient, org.mockito.Mockito.never())
+                .obtenerHistorial(org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        verify(geoClient, org.mockito.Mockito.never())
+                .obtenerHistorial(org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void dashboardHaceFallbackALiveCuandoFaltaDatosJson() throws Exception {
+        BpmClient bpmClient = mock(BpmClient.class);
+        GeoClient geoClient = mock(GeoClient.class);
+        InMemoryStorage storage = new InMemoryStorage();
+        ObjectMapper objectMapper = new ObjectMapper();
+
+        when(bpmClient.obtenerHistorial(RUN_P, FECHA, FECHA))
+                .thenReturn(List.of(new BpmItem(1L, RUN_P, 80, 97, FECHA.atTime(9, 0))));
+        when(geoClient.obtenerHistorial(RUN_P, FECHA, FECHA))
+                .thenReturn(List.of(new GeoItem(1L, RUN_P, FECHA.toString(), LocalTime.of(9, 5), -33.4, -70.6)));
+
+        ReporteService reporteService = new ReporteService(
+                bpmClient, geoClient, storage, objectMapper, 200, "reportes");
+
+        DashboardResponse dashboard = reporteService.dashboard(
+                RUN_P, FECHA, FECHA, "Ana", "12.345.678-9");
+
+        assertEquals("api", dashboard.fuenteDatos());
+        assertEquals(0, dashboard.diasDesdeStorage());
+        assertEquals(1, dashboard.diasDesdeApi());
+        assertEquals(1, dashboard.series().bpm().size());
+        assertEquals(80, dashboard.series().bpm().get(0).valorBpm());
     }
 
     private static class InMemoryStorage extends ReportStorageService {
