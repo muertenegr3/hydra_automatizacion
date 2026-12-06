@@ -6,7 +6,10 @@ API Spring Boot de solo lectura que entrega datos de BPM, SpO₂ y geolocalizaci
 
 | Variable | Uso | Ejemplo |
 |---|---|---|
-| `AUTOMATION_API_KEY` | Clave exigida en `X-API-Key`. Si queda vacía, la API no exige clave (solo desarrollo). | `una-clave-larga` |
+| `AUTOMATION_API_KEY` | Clave compartida del cliente de automatización. Se usa solo para intercambiarla por un JWT en `POST /api/automation/auth/token`, y como respaldo en modo transición. Si queda vacía, la API no exige clave (solo desarrollo). | `una-clave-larga` |
+| `JWT_SECRET` | Secreto HS256 para emitir y validar los JWT de esta API. Debe tener al menos 32 caracteres; sin él, el intercambio por JWT responde `503` y el cliente sigue usando la API key en transición. | `64-caracteres-aleatorios` |
+| `AUTOMATION_JWT_MINUTES` | Duración del JWT de acceso, en minutos. | `15` |
+| `AUTOMATION_ALLOW_API_KEY` | Si es `false`, los endpoints ya no aceptan `X-API-Key` directo y exigen Bearer JWT. | `true` |
 | `HYDRA_CRUD_URL` | URL base de hydra-crud. | `https://hydra-crud.onrender.com` |
 | `HYDRA_GEO_URL` | URL base de geolocalización. | `https://geolocalizaci-n-1.onrender.com` |
 | `HYDRA_SECURITY_URL` | URL base del servicio de seguridad, usada para mostrar el RUN en los PDFs automáticos. Si falla, el reporte se genera con `RUN: No informado`. | `https://hydra-arm-security.onrender.com` |
@@ -28,6 +31,7 @@ Requiere JDK 17 o superior.
 
 ```powershell
 $env:AUTOMATION_API_KEY = "una-clave-larga"
+$env:JWT_SECRET = "una-clave-larga-de-al-menos-32-caracteres"
 .\mvnw.cmd spring-boot:run
 ```
 
@@ -66,8 +70,9 @@ docker run --rm -p 8080:8080 `
 
 ## Endpoints
 
-Todos los endpoints, excepto `GET /api/automation/health`, requieren `X-API-Key` cuando `AUTOMATION_API_KEY` está configurada.
+Todos los endpoints, excepto `GET /api/automation/health`, requieren autenticación cuando `AUTOMATION_API_KEY` está configurada: un JWT Bearer válido emitido por esta misma API, o —solo en modo transición (`AUTOMATION_ALLOW_API_KEY=true`, valor por defecto)— la `X-API-Key` directa.
 
+- `POST /api/automation/auth/token` — intercambia la `X-API-Key` configurada por un JWT Bearer de corta duración (15 minutos por defecto). Requiere el header `X-API-Key` y `JWT_SECRET` configurado en el servidor.
 - `GET /api/automation/health` — chequeo liviano del proceso, usado por Render.
 - `GET /api/automation/health/deep` — chequeo profundo y protegido de CRUD, BPM, geolocalización, seguridad y Supabase Storage. Responde `503` si cae una dependencia crítica y `200` con estado `DEGRADED` si solo cae seguridad.
 - `GET /api/automation/dashboard?runP=...&desde=YYYY-MM-DD&hasta=YYYY-MM-DD`
