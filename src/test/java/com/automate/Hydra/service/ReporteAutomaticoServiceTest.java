@@ -6,6 +6,7 @@ import com.automate.Hydra.client.PacienteClient;
 import com.automate.Hydra.client.SecurityClient;
 import com.automate.Hydra.dto.BpmItem;
 import com.automate.Hydra.dto.DashboardResponse;
+import com.automate.Hydra.dto.DatosReporteDia;
 import com.automate.Hydra.dto.GeoItem;
 import com.automate.Hydra.dto.PacienteResumen;
 import com.automate.Hydra.dto.ReporteAutomaticoDia;
@@ -254,6 +255,100 @@ class ReporteAutomaticoServiceTest {
         assertEquals(1, dashboard.diasDesdeApi());
         assertEquals(1, dashboard.series().bpm().size());
         assertEquals(80, dashboard.series().bpm().get(0).valorBpm());
+    }
+
+    @Test
+    void bloqueaSobrescrituraDeReporteExistenteSinPermisoExplicito() {
+        PacienteClient pacienteClient = mock(PacienteClient.class);
+        SecurityClient securityClient = mock(SecurityClient.class);
+        ReporteService reporteService = mock(ReporteService.class);
+        PdfReportService pdfReportService = mock(PdfReportService.class);
+        InMemoryStorage storage = new InMemoryStorage();
+
+        when(pacienteClient.listar()).thenReturn(List.of(
+                new PacienteResumen(RUN_P, "Ana", null, null, null)));
+        when(securityClient.desencriptar(RUN_P)).thenReturn(null);
+        when(reporteService.obtenerBpm(RUN_P, FECHA, FECHA))
+                .thenReturn(List.of(new BpmItem(
+                        1L, RUN_P, 72, 98, FECHA.atTime(10, 15))));
+        when(reporteService.obtenerGeo(RUN_P, FECHA, FECHA))
+                .thenReturn(List.of(new GeoItem(
+                        1L, RUN_P, FECHA.toString(), LocalTime.of(10, 20), -33.45, -70.66)));
+        when(pdfReportService.generarBpm(anyList(), eq("Ana"),
+                isNull(), eq(FECHA), eq(FECHA)))
+                .thenReturn(new byte[]{1});
+        when(pdfReportService.generarGeolocalizacion(anyList(), eq("Ana"),
+                isNull(), eq(FECHA), eq(FECHA)))
+                .thenReturn(new byte[]{2});
+
+        ReporteAutomaticoService service = new ReporteAutomaticoService(
+                pacienteClient, reporteService, pdfReportService, storage,
+                securityClient, new ObjectMapper(), true, "reportes", 14, 90);
+
+        service.generarDia(FECHA, false);
+
+        IllegalStateException ex = assertThrows(
+                IllegalStateException.class,
+                () -> service.generarDia(FECHA, true));
+        assertTrue(ex.getMessage().contains("permitirSobrescritura"));
+        verify(pacienteClient, times(1)).listar();
+
+        service.generarDia(FECHA, true, true);
+        verify(pacienteClient, times(2)).listar();
+    }
+
+    @Test
+    void datosJsonDelDiaNoIncluyeDuplicadosNiRegistrosDeOtrosDias() throws Exception {
+        PacienteClient pacienteClient = mock(PacienteClient.class);
+        SecurityClient securityClient = mock(SecurityClient.class);
+        ReporteService reporteService = mock(ReporteService.class);
+        PdfReportService pdfReportService = mock(PdfReportService.class);
+        InMemoryStorage storage = new InMemoryStorage();
+
+        when(pacienteClient.listar()).thenReturn(List.of(
+                new PacienteResumen(RUN_P, "Ana", null, null, null)));
+        when(securityClient.desencriptar(RUN_P)).thenReturn(null);
+
+        BpmItem bpmDelDia = new BpmItem(1L, RUN_P, 72, 98, FECHA.atTime(10, 15));
+        BpmItem bpmDuplicado = new BpmItem(1L, RUN_P, 72, 98, FECHA.atTime(10, 15));
+        BpmItem bpmOtroDia = new BpmItem(
+                2L, RUN_P, 80, 97, FECHA.minusDays(1).atTime(9, 0));
+        when(reporteService.obtenerBpm(RUN_P, FECHA, FECHA))
+                .thenReturn(List.of(bpmDelDia, bpmDuplicado, bpmOtroDia));
+
+        GeoItem geoDelDia = new GeoItem(
+                1L, RUN_P, FECHA.toString(), LocalTime.of(10, 20), -33.45, -70.66);
+        GeoItem geoDuplicado = new GeoItem(
+                1L, RUN_P, FECHA.toString(), LocalTime.of(10, 20), -33.45, -70.66);
+        GeoItem geoOtroDia = new GeoItem(
+                2L, RUN_P, FECHA.minusDays(1).toString(), LocalTime.of(8, 0), -33.44, -70.65);
+        when(reporteService.obtenerGeo(RUN_P, FECHA, FECHA))
+                .thenReturn(List.of(geoDelDia, geoDuplicado, geoOtroDia));
+
+        when(pdfReportService.generarBpm(anyList(), eq("Ana"),
+                isNull(), eq(FECHA), eq(FECHA)))
+                .thenReturn(new byte[]{1});
+        when(pdfReportService.generarGeolocalizacion(anyList(), eq("Ana"),
+                isNull(), eq(FECHA), eq(FECHA)))
+                .thenReturn(new byte[]{2});
+
+        ReporteAutomaticoService service = new ReporteAutomaticoService(
+                pacienteClient, reporteService, pdfReportService, storage,
+                securityClient, new ObjectMapper(), true, "reportes", 14, 90);
+
+        service.generarDia(FECHA, false);
+
+        String hash = ReporteHash.sha256(RUN_P);
+        byte[] json = storage.descargar(
+                "reportes/diarios/2026-11-28/" + hash + "/datos.json");
+        DatosReporteDia datos = new ObjectMapper().readValue(json, DatosReporteDia.class);
+
+        assertEquals(1, datos.bpm().size());
+        assertEquals(1L, datos.bpm().get(0).idHistorialBpm());
+        assertEquals(FECHA, datos.bpm().get(0).fecha().toLocalDate());
+        assertEquals(1, datos.geolocalizacion().size());
+        assertEquals(1L, datos.geolocalizacion().get(0).id());
+        assertEquals(FECHA.toString(), datos.geolocalizacion().get(0).fecha());
     }
 
     private static class InMemoryStorage extends ReportStorageService {

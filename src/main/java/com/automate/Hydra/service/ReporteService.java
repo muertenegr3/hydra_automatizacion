@@ -24,6 +24,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,19 +67,72 @@ public class ReporteService {
     }
 
     public List<BpmItem> obtenerBpm(String runP, LocalDate desde, LocalDate hasta) {
-        return bpmClient.obtenerHistorial(runP, desde, hasta).stream()
-                .filter(item -> item.fecha() != null)
+        Map<String, BpmItem> unicos = new LinkedHashMap<>();
+
+        for (BpmItem item : bpmClient.obtenerHistorial(runP, desde, hasta)) {
+            if (item == null || item.fecha() == null) {
+                continue;
+            }
+            LocalDate fecha = item.fecha().toLocalDate();
+            if (desde != null && fecha.isBefore(desde)) {
+                continue;
+            }
+            if (hasta != null && fecha.isAfter(hasta)) {
+                continue;
+            }
+            unicos.putIfAbsent(claveBpm(item), item);
+        }
+
+        return unicos.values().stream()
                 .sorted(Comparator.comparing(BpmItem::fecha).reversed())
                 .toList();
     }
 
     public List<GeoItem> obtenerGeo(String runP, LocalDate desde, LocalDate hasta) {
-        return geoClient.obtenerHistorial(runP, desde, hasta).stream()
-                .filter(item -> item.fechaLocal() != null)
+        Map<String, GeoItem> unicos = new LinkedHashMap<>();
+
+        for (GeoItem item : geoClient.obtenerHistorial(runP, desde, hasta)) {
+            if (item == null) {
+                continue;
+            }
+            LocalDate fecha = item.fechaLocal();
+            if (fecha == null) {
+                continue;
+            }
+            if (desde != null && fecha.isBefore(desde)) {
+                continue;
+            }
+            if (hasta != null && fecha.isAfter(hasta)) {
+                continue;
+            }
+            unicos.putIfAbsent(claveGeo(item), item);
+        }
+
+        return unicos.values().stream()
                 .sorted(Comparator.comparing(
                         GeoItem::fechaLocal,
                         Comparator.nullsLast(Comparator.naturalOrder())).reversed())
                 .toList();
+    }
+
+    private String claveBpm(BpmItem item) {
+        if (item.idHistorialBpm() != null) {
+            return "id:" + item.idHistorialBpm();
+        }
+        return "sin-id:" + item.fecha()
+                + ":" + item.valorBpm()
+                + ":" + item.spo2()
+                + ":" + item.runP();
+    }
+
+    private String claveGeo(GeoItem item) {
+        if (item.id() != null) {
+            return "id:" + item.id();
+        }
+        return "sin-id:" + item.fecha()
+                + ":" + item.hora()
+                + ":" + item.latitud()
+                + ":" + item.longitud();
     }
 
     public DashboardResponse dashboard(

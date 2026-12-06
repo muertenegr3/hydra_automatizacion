@@ -67,23 +67,28 @@ public class ReporteAutomaticoController {
     }
 
     /**
-     * Regeneración manual. Sirve para recuperar un día que falló o para
-     * reemplazar un reporte ya publicado usando forzar=true.
+     * Regeneración manual. Sirve para recuperar un día que falló. Para
+     * reemplazar un reporte ya publicado se requiere además
+     * permitirSobrescritura=true.
      */
     @PostMapping("/generar")
     public ReporteAutomaticoDia generar(
             @RequestParam(required = false)
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate fecha,
-            @RequestParam(defaultValue = "false") boolean forzar) {
+            @RequestParam(defaultValue = "false") boolean forzar,
+            @RequestParam(defaultValue = "false") boolean permitirSobrescritura) {
         LocalDate fechaReporte = fecha != null
                 ? fecha
                 : LocalDate.now(ZONA_CHILE).minusDays(1);
-        return reporteAutomaticoService.generarDia(fechaReporte, forzar);
+        return reporteAutomaticoService.generarDia(
+                fechaReporte, forzar, permitirSobrescritura);
     }
 
     /**
      * Genera datos.json/PDFs para un rango de fechas. Útil antes de borrar
      * tablas de origen, para que el dashboard histórico pueda leer desde Storage.
+     * Si ya existen reportes, se requiere forzar=true y
+     * permitirSobrescritura=true de forma explícita.
      */
     @PostMapping("/backfill")
     public List<ReporteAutomaticoDia> backfill(
@@ -91,8 +96,10 @@ public class ReporteAutomaticoController {
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate desde,
             @RequestParam(required = false)
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate hasta,
-            @RequestParam(defaultValue = "false") boolean forzar) {
-        return reporteAutomaticoService.backfill(desde, hasta, forzar);
+            @RequestParam(defaultValue = "false") boolean forzar,
+            @RequestParam(defaultValue = "false") boolean permitirSobrescritura) {
+        return reporteAutomaticoService.backfill(
+                desde, hasta, forzar, permitirSobrescritura);
     }
 
     private void validarRunP(String runP) {

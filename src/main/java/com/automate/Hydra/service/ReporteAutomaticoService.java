@@ -27,7 +27,9 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -107,6 +109,16 @@ public class ReporteAutomaticoService {
     }
 
     public synchronized ReporteAutomaticoDia generarDia(LocalDate fecha, boolean forzar) {
+        return generarDia(fecha, forzar, false);
+    }
+
+    /**
+     * Genera un día. Si ya existe un manifest y se usa forzar=true, se exige
+     * permitirSobrescritura=true para no reemplazar por accidente un snapshot
+     * histórico ya publicado (por ejemplo, después de limpiar las tablas de origen).
+     */
+    public synchronized ReporteAutomaticoDia generarDia(
+            LocalDate fecha, boolean forzar, boolean permitirSobrescritura) {
         Objects.requireNonNull(fecha, "La fecha del reporte es obligatoria");
 
         if (!storage.configurado()) {
@@ -126,7 +138,14 @@ public class ReporteAutomaticoService {
             }
         }
 
-        log.info("Generando reporte automático para {} (forzar={})", fecha, forzar);
+        if (forzar && storage.existe(manifestKey) && !permitirSobrescritura) {
+            throw new IllegalStateException(
+                    "El reporte automático " + fecha + " ya existe. "
+                            + "Para reemplazarlo use forzar=true y permitirSobrescritura=true");
+        }
+
+        log.info("Generando reporte automático para {} (forzar={}, permitirSobrescritura={})",
+                fecha, forzar, permitirSobrescritura);
         List<PacienteResumen> pacientes = pacienteClient.listar();
         if (pacientes.isEmpty()) {
             throw new IllegalStateException(
@@ -234,11 +253,16 @@ public class ReporteAutomaticoService {
     }
 
     public List<ReporteAutomaticoDia> backfill(LocalDate desde, LocalDate hasta, boolean forzar) {
+        return backfill(desde, hasta, forzar, false);
+    }
+
+    public List<ReporteAutomaticoDia> backfill(
+            LocalDate desde, LocalDate hasta, boolean forzar, boolean permitirSobrescritura) {
         Rango rango = resolverRango(desde, hasta);
         List<ReporteAutomaticoDia> resultados = new ArrayList<>();
         for (LocalDate fecha = rango.desde(); !fecha.isAfter(rango.hasta()); fecha = fecha.plusDays(1)) {
             try {
-                resultados.add(generarDia(fecha, forzar));
+                resultados.add(generarDia(fecha, forzar, permitirSobrescritura));
             } catch (Exception ex) {
                 log.error("Falló el backfill del reporte automático {}", fecha, ex);
                 resultados.add(new ReporteAutomaticoDia(
@@ -284,10 +308,7 @@ public class ReporteAutomaticoService {
         String bpmEstado = "OK";
         List<BpmItem> bpm;
         try {
-            bpm = reporteService.obtenerBpm(runP, fecha, fecha).stream()
-                    .filter(item -> item.fecha() != null
-                            && fecha.equals(item.fecha().toLocalDate()))
-                    .toList();
+            bpm = normalizarBpm(reporteService.obtenerBpm(runP, fecha, fecha), fecha);
             if (bpm.isEmpty()) {
                 bpmEstado = "SIN_DATOS";
             }
@@ -301,10 +322,7 @@ public class ReporteAutomaticoService {
         String geoEstado = "OK";
         List<GeoItem> geo;
         try {
-            geo = reporteService.obtenerGeo(runP, fecha, fecha).stream()
-                    .filter(item -> item.fechaLocal() != null
-                            && fecha.equals(item.fechaLocal()))
-                    .toList();
+            geo = normalizarGeo(reporteService.obtenerGeo(runP, fecha, fecha), fecha);
             if (geo.isEmpty()) {
                 geoEstado = "SIN_DATOS";
             }
@@ -365,6 +383,55 @@ public class ReporteAutomaticoService {
                 bpmEstado,
                 geoEstado,
                 errores.isEmpty() ? null : String.join("; ", errores));
+    }
+
+    private List<BpmItem> normalizarBpm(List<BpmItem> items, LocalDate fecha) {
+        if (items == null) {
+            return List.of();
+        }
+        Map<String, BpmItem> unicos = new LinkedHashMap<>();
+        for (BpmItem item : items) {
+            if (item == null || item.fecha() == null
+                    || !fecha.equals(item.fecha().toLocalDate())) {
+                continue;
+            }
+            unicos.putIfAbsent(claveBpm(item), item);
+        }
+        return new ArrayList<>(unicos.values());
+    }
+
+    private List<GeoItem> normalizarGeo(List<GeoItem> items, LocalDate fecha) {
+        if (items == null) {
+            return List.of();
+        }
+        Map<String, GeoItem> unicos = new LinkedHashMap<>();
+        for (GeoItem item : items) {
+            if (item == null || !fecha.equals(item.fechaLocal())) {
+                continue;
+            }
+            unicos.putIfAbsent(claveGeo(item), item);
+        }
+        return new ArrayList<>(unicos.values());
+    }
+
+    private String claveBpm(BpmItem item) {
+        if (item.idHistorialBpm() != null) {
+            return "id:" + item.idHistorialBpm();
+        }
+        return "sin-id:" + item.fecha()
+                + ":" + item.valorBpm()
+                + ":" + item.spo2()
+                + ":" + item.runP();
+    }
+
+    private String claveGeo(GeoItem item) {
+        if (item.id() != null) {
+            return "id:" + item.id();
+        }
+        return "sin-id:" + item.fecha()
+                + ":" + item.hora()
+                + ":" + item.latitud()
+                + ":" + item.longitud();
     }
 
     private ReporteAutomaticoDia leerManifest(LocalDate fecha) {

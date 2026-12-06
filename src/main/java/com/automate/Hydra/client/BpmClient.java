@@ -1,6 +1,8 @@
 package com.automate.Hydra.client;
 
 import com.automate.Hydra.dto.BpmItem;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
@@ -12,10 +14,14 @@ import org.springframework.web.util.UriComponentsBuilder;
 import java.net.URI;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Component
 public class BpmClient {
+
+    private static final Logger log = LoggerFactory.getLogger(BpmClient.class);
 
     private final RestClient restClient;
     private final int pageSize;
@@ -31,20 +37,44 @@ public class BpmClient {
     }
 
     public List<BpmItem> obtenerHistorial(String runP, LocalDate desde, LocalDate hasta) {
-        List<BpmItem> resultados = new ArrayList<>();
+        Map<String, BpmItem> unicos = new LinkedHashMap<>();
 
         for (int pagina = 0; pagina < maxPages; pagina++) {
             List<BpmItem> paginaActual = obtenerPagina(runP, desde, hasta, pagina);
             if (paginaActual == null || paginaActual.isEmpty()) {
                 break;
             }
-            resultados.addAll(paginaActual);
+
+            int antes = unicos.size();
+            for (BpmItem item : paginaActual) {
+                if (item == null) {
+                    continue;
+                }
+                unicos.putIfAbsent(clave(item), item);
+            }
+
+            if (unicos.size() == antes) {
+                log.warn("La pagina {} de BPM no aporto registros nuevos; "
+                        + "se detiene la paginacion para evitar duplicados", pagina);
+                break;
+            }
+
             if (paginaActual.size() < pageSize) {
                 break;
             }
         }
 
-        return resultados;
+        return new ArrayList<>(unicos.values());
+    }
+
+    private String clave(BpmItem item) {
+        if (item.idHistorialBpm() != null) {
+            return "id:" + item.idHistorialBpm();
+        }
+        return "sin-id:" + item.fecha()
+                + ":" + item.valorBpm()
+                + ":" + item.spo2()
+                + ":" + item.runP();
     }
 
     private List<BpmItem> obtenerPagina(
