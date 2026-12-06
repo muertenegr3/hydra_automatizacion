@@ -14,6 +14,7 @@ import com.automate.Hydra.util.ReporteHash;
 import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
@@ -22,6 +23,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -57,7 +59,26 @@ public class ReporteAutomaticoService {
     private final String prefijo;
     private final int defaultDays;
     private final int maxDays;
+    private final Clock clock;
+    private final int catchupDays;
 
+    public ReporteAutomaticoService(
+            PacienteClient pacienteClient,
+            ReporteService reporteService,
+            PdfReportService pdfReportService,
+            ReportStorageService storage,
+            SecurityClient securityClient,
+            ObjectMapper objectMapper,
+            boolean enabled,
+            String prefijo,
+            int defaultDays,
+            int maxDays) {
+        this(pacienteClient, reporteService, pdfReportService, storage, securityClient,
+                objectMapper, enabled, prefijo, defaultDays, maxDays,
+                Clock.system(ZONA_CHILE), 14);
+    }
+
+    @Autowired
     public ReporteAutomaticoService(
             PacienteClient pacienteClient,
             ReporteService reporteService,
@@ -68,7 +89,9 @@ public class ReporteAutomaticoService {
             @Value("${hydra.reportes.automaticos.enabled:true}") boolean enabled,
             @Value("${hydra.reportes.automaticos.prefix:reportes}") String prefijo,
             @Value("${hydra.reportes.default-days:14}") int defaultDays,
-            @Value("${hydra.reportes.max-days:90}") int maxDays) {
+            @Value("${hydra.reportes.max-days:90}") int maxDays,
+            Clock clock,
+            @Value("${hydra.reportes.automaticos.catchup-days:14}") int catchupDays) {
         this.pacienteClient = pacienteClient;
         this.reporteService = reporteService;
         this.pdfReportService = pdfReportService;
@@ -79,6 +102,8 @@ public class ReporteAutomaticoService {
         this.prefijo = normalizarPrefijo(prefijo);
         this.defaultDays = Math.max(1, defaultDays);
         this.maxDays = Math.max(this.defaultDays, maxDays);
+        this.clock = clock == null ? Clock.system(ZONA_CHILE) : clock;
+        this.catchupDays = Math.max(1, Math.min(catchupDays, this.maxDays));
     }
 
     /**
@@ -87,7 +112,7 @@ public class ReporteAutomaticoService {
      */
     @Scheduled(cron = "0 0 2 * * *", zone = "America/Santiago")
     public void generarReporteDiario() {
-        ejecutarAyer("job diario");
+        recuperarDiasFaltantes("job diario");
     }
 
     /**
@@ -96,16 +121,16 @@ public class ReporteAutomaticoService {
      */
     @Scheduled(cron = "0 0 4 * * *", zone = "America/Santiago")
     public void reintentarReporteDiario() {
-        ejecutarAyer("reintento");
+        recuperarDiasFaltantes("reintento");
     }
 
     /**
-     * Si Render reinicia el servicio después de las 02:00, se recupera el
-     * reporte pendiente del día anterior.
+     * Si Render reinicia el servicio, se recuperan los reportes de los
+     * últimos días que falten, estén incompletos o tengan errores.
      */
     @EventListener(ApplicationReadyEvent.class)
     public void recuperarReportePendienteAlIniciar() {
-        ejecutarAyer("recuperación al iniciar");
+        recuperarDiasFaltantes("recuperación al iniciar");
     }
 
     public synchronized ReporteAutomaticoDia generarDia(LocalDate fecha, boolean forzar) {
@@ -160,7 +185,7 @@ public class ReporteAutomaticoService {
 
         ReporteAutomaticoDia dia = new ReporteAutomaticoDia(
                 fecha,
-                LocalDateTime.now(ZONA_CHILE),
+                LocalDateTime.now(clock),
                 reportes.size(),
                 reportes);
 
@@ -258,7 +283,7 @@ public class ReporteAutomaticoService {
 
     public List<ReporteAutomaticoDia> backfill(
             LocalDate desde, LocalDate hasta, boolean forzar, boolean permitirSobrescritura) {
-        Rango rango = resolverRango(desde, hasta);
+        Rango rango = resolverRangoBackfill(desde, hasta);
         List<ReporteAutomaticoDia> resultados = new ArrayList<>();
         for (LocalDate fecha = rango.desde(); !fecha.isAfter(rango.hasta()); fecha = fecha.plusDays(1)) {
             try {
@@ -267,7 +292,7 @@ public class ReporteAutomaticoService {
                 log.error("Falló el backfill del reporte automático {}", fecha, ex);
                 resultados.add(new ReporteAutomaticoDia(
                         fecha,
-                        LocalDateTime.now(ZONA_CHILE),
+                        LocalDateTime.now(clock),
                         0,
                         List.of(new ReporteAutomaticoPaciente(
                                 null, "BACKFILL", null, null, "ERROR", "ERROR", mensaje(ex)))));
@@ -276,7 +301,13 @@ public class ReporteAutomaticoService {
         return resultados;
     }
 
-    private void ejecutarAyer(String origen) {
+    /**
+     * Recupera los días recientes que falten o estén incompletos. Cada día
+     * pasa por {@link #generarDia(LocalDate, boolean)}, que omite los días
+     * ya completos y regenera los que tienen errores o no tienen
+     * {@code datos.json}. Un fallo en un día no detiene los demás.
+     */
+    public void recuperarDiasFaltantes(String origen) {
         if (!enabled) {
             log.debug("Reportes automáticos deshabilitados; se omite {}", origen);
             return;
@@ -287,13 +318,28 @@ public class ReporteAutomaticoService {
             return;
         }
 
-        LocalDate ayer = LocalDate.now(ZONA_CHILE).minusDays(1);
-        try {
-            generarDia(ayer, false);
-        } catch (Exception ex) {
-            log.error("Falló la generación del reporte automático {} ({})",
-                    ayer, origen, ex);
+        LocalDate hasta = hoy().minusDays(1);
+        LocalDate desde = hasta.minusDays(catchupDays - 1L);
+        int completados = 0;
+        int fallidos = 0;
+
+        for (LocalDate fecha = desde; !fecha.isAfter(hasta); fecha = fecha.plusDays(1)) {
+            try {
+                generarDia(fecha, false);
+                completados++;
+            } catch (Exception ex) {
+                fallidos++;
+                log.error("Falló la recuperación del reporte automático {} ({})",
+                        fecha, origen, ex);
+            }
         }
+
+        log.info("Recuperación automática ({}) {}..{}: {} días completos, {} fallidos",
+                origen, desde, hasta, completados, fallidos);
+    }
+
+    private LocalDate hoy() {
+        return LocalDate.now(clock);
     }
 
     private ReporteAutomaticoPaciente generarPaciente(
@@ -339,7 +385,7 @@ public class ReporteAutomaticoService {
                     DatosReporteDia.VERSION_ACTUAL,
                     fecha,
                     runHash,
-                    LocalDateTime.now(ZONA_CHILE),
+                    LocalDateTime.now(clock),
                     bpm,
                     geo);
             byte[] json = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(datos);
@@ -467,7 +513,17 @@ public class ReporteAutomaticoService {
     }
 
     private Rango resolverRango(LocalDate desde, LocalDate hasta) {
-        LocalDate fechaHasta = hasta != null ? hasta : LocalDate.now(ZONA_CHILE);
+        return resolverRango(desde, hasta, hoy());
+    }
+
+    private Rango resolverRangoBackfill(LocalDate desde, LocalDate hasta) {
+        // El día en curso todavía está incompleto: un backfill solo debe
+        // llegar, por defecto, hasta el día anterior cerrado.
+        return resolverRango(desde, hasta, hoy().minusDays(1));
+    }
+
+    private Rango resolverRango(LocalDate desde, LocalDate hasta, LocalDate hastaPorDefecto) {
+        LocalDate fechaHasta = hasta != null ? hasta : hastaPorDefecto;
         LocalDate fechaDesde = desde != null
                 ? desde
                 : fechaHasta.minusDays(defaultDays - 1L);

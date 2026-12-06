@@ -11,6 +11,7 @@ API Spring Boot de solo lectura que entrega datos de BPM, SpO₂ y geolocalizaci
 | `HYDRA_GEO_URL` | URL base de geolocalización. | `https://geolocalizaci-n-1.onrender.com` |
 | `HYDRA_SECURITY_URL` | URL base del servicio de seguridad, usada para mostrar el RUN en los PDFs automáticos. Si falla, el reporte se genera con `RUN: No informado`. | `https://hydra-arm-security.onrender.com` |
 | `AUTOMATION_REPORTS_ENABLED` | Activa el scheduler y la recuperación al iniciar. | `true` |
+| `AUTOMATION_CATCHUP_DAYS` | Días recientes que la recuperación automática revisa al iniciar y en los jobs de las 02:00/04:00. Máximo según `max-days` (90). | `14` |
 | `SUPABASE_S3_ENDPOINT` | Endpoint S3 de Supabase Storage. | `https://<proyecto>.supabase.co/storage/v1/s3` |
 | `SUPABASE_S3_REGION` | Región del proyecto Supabase. | `us-west-2` |
 | `SUPABASE_S3_ACCESS_KEY` | Access key de Storage. | `...` |
@@ -65,9 +66,10 @@ docker run --rm -p 8080:8080 `
 
 ## Endpoints
 
-Todos los endpoints, excepto `health`, requieren `X-API-Key` cuando `AUTOMATION_API_KEY` está configurada.
+Todos los endpoints, excepto `GET /api/automation/health`, requieren `X-API-Key` cuando `AUTOMATION_API_KEY` está configurada.
 
-- `GET /api/automation/health`
+- `GET /api/automation/health` — chequeo liviano del proceso, usado por Render.
+- `GET /api/automation/health/deep` — chequeo profundo y protegido de CRUD, BPM, geolocalización, seguridad y Supabase Storage. Responde `503` si cae una dependencia crítica y `200` con estado `DEGRADED` si solo cae seguridad.
 - `GET /api/automation/dashboard?runP=...&desde=YYYY-MM-DD&hasta=YYYY-MM-DD`
 - `GET /api/automation/reportes/preview?runP=...&desde=YYYY-MM-DD&hasta=YYYY-MM-DD`
 - `GET /api/automation/reportes/bpm/excel?runP=...&desde=...&hasta=...`
@@ -81,7 +83,7 @@ Todos los endpoints, excepto `health`, requieren `X-API-Key` cuando `AUTOMATION_
 
 Parámetros opcionales: `nombrePaciente` y `runVisible` (solo se usan para mostrar en el reporte; el filtro real es `runP`).
 
-Sin fechas, el rango por defecto es de los últimos 14 días. El rango máximo es de 90 días.
+Sin fechas, el rango por defecto es de los últimos 14 días. El rango máximo es de 90 días. La excepción es el backfill, cuyo `hasta` por defecto es el día anterior, porque el día en curso todavía está incompleto.
 
 El dashboard, la vista previa y las descargas Excel/PDF por rango leen primero los snapshots `datos.json` guardados en Supabase Storage por día y paciente. Solo para los días sin snapshot consultan las APIs de origen, de modo que los períodos históricos siguen disponibles aunque las tablas de origen se hayan purgado. La respuesta de `preview` incluye además `fuenteDatos`, `diasDesdeStorage`, `diasDesdeApi` y `diasSinRespaldo`.
 
@@ -98,7 +100,7 @@ Todos los días a las **02:00 de America/Santiago** se genera el reporte del dí
 
 Si un paciente no tiene registros, se publica igual un PDF con el texto “Sin registros en el período seleccionado”. Si una API de origen falla, el PDF se genera con el estado de error registrado en el manifest.
 
-Además hay un reintento a las 04:00 y una recuperación automática al iniciar el servicio si el reporte del día anterior no existe o quedó con errores.
+Además hay un reintento a las 04:00 y una recuperación automática al iniciar el servicio. Ambas revisan los últimos `AUTOMATION_CATCHUP_DAYS` días (14 por defecto): omiten los días completos y regeneran los que falten o tengan errores, continuando con los demás días si uno falla.
 
 Las APIs de origen deben estar disponibles. Si alguna está dormida o falla, el error queda en el manifest y el reintento puede recuperarlo.
 

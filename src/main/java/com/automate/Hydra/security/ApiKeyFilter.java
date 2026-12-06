@@ -22,7 +22,8 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         return "OPTIONS".equalsIgnoreCase(request.getMethod())
-                || request.getRequestURI().startsWith("/api/automation/health")
+                // Solo el health liviano es público; /health/deep exige API key.
+                || "/api/automation/health".equals(request.getRequestURI())
                 || request.getRequestURI().startsWith("/error");
     }
 

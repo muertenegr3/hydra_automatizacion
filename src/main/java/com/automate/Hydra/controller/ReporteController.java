@@ -3,10 +3,12 @@ package com.automate.Hydra.controller;
 import com.automate.Hydra.dto.BpmItem;
 import com.automate.Hydra.dto.DashboardResponse;
 import com.automate.Hydra.dto.GeoItem;
+import com.automate.Hydra.dto.HealthResponse;
 import com.automate.Hydra.dto.PreviewResponse;
 import com.automate.Hydra.exception.NoDataException;
 import com.automate.Hydra.service.DatosReporte;
 import com.automate.Hydra.service.ExcelReportService;
+import com.automate.Hydra.service.HealthService;
 import com.automate.Hydra.service.PdfReportService;
 import com.automate.Hydra.service.ReporteService;
 import org.springframework.beans.factory.annotation.Value;
@@ -40,6 +42,7 @@ public class ReporteController {
     private final ReporteService reporteService;
     private final ExcelReportService excelReportService;
     private final PdfReportService pdfReportService;
+    private final HealthService healthService;
     private final int defaultDays;
     private final int maxDays;
 
@@ -47,11 +50,13 @@ public class ReporteController {
             ReporteService reporteService,
             ExcelReportService excelReportService,
             PdfReportService pdfReportService,
+            HealthService healthService,
             @Value("${hydra.reportes.default-days:14}") int defaultDays,
             @Value("${hydra.reportes.max-days:90}") int maxDays) {
         this.reporteService = reporteService;
         this.excelReportService = excelReportService;
         this.pdfReportService = pdfReportService;
+        this.healthService = healthService;
         this.defaultDays = Math.max(1, defaultDays);
         this.maxDays = Math.max(defaultDays, maxDays);
     }
@@ -59,6 +64,15 @@ public class ReporteController {
     @GetMapping("/health")
     public Map<String, String> health() {
         return Map.of("status", "UP", "service", "automation");
+    }
+
+    @GetMapping("/health/deep")
+    public ResponseEntity<HealthResponse> healthDeep() {
+        HealthResponse respuesta = healthService.deep();
+        HttpStatus status = "DOWN".equals(respuesta.status())
+                ? HttpStatus.SERVICE_UNAVAILABLE
+                : HttpStatus.OK;
+        return ResponseEntity.status(status).body(respuesta);
     }
 
     @GetMapping("/dashboard")

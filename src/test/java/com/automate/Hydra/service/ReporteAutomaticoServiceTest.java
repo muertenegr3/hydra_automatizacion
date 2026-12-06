@@ -17,8 +17,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,7 +31,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
@@ -349,6 +354,94 @@ class ReporteAutomaticoServiceTest {
         assertEquals(1, datos.geolocalizacion().size());
         assertEquals(1L, datos.geolocalizacion().get(0).id());
         assertEquals(FECHA.toString(), datos.geolocalizacion().get(0).fecha());
+    }
+
+    @Test
+    void backfillPorDefectoTerminaAyerYNoIncluyeHoy() {
+        PacienteClient pacienteClient = mock(PacienteClient.class);
+        SecurityClient securityClient = mock(SecurityClient.class);
+        ReporteService reporteService = mock(ReporteService.class);
+        PdfReportService pdfReportService = mock(PdfReportService.class);
+        InMemoryStorage storage = new InMemoryStorage();
+
+        when(pacienteClient.listar()).thenReturn(List.of(
+                new PacienteResumen(RUN_P, "Ana", null, null, null)));
+        when(securityClient.desencriptar(anyString())).thenReturn(null);
+        when(reporteService.obtenerBpm(anyString(), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of());
+        when(reporteService.obtenerGeo(anyString(), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of());
+        when(pdfReportService.generarBpm(anyList(), eq("Ana"), isNull(),
+                any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(new byte[]{1});
+        when(pdfReportService.generarGeolocalizacion(anyList(), eq("Ana"), isNull(),
+                any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(new byte[]{2});
+
+        ReporteAutomaticoService service = servicioConReloj(
+                pacienteClient, reporteService, pdfReportService, storage, securityClient,
+                Clock.fixed(relojFijo(), ZoneId.of("America/Santiago")), 14);
+
+        List<ReporteAutomaticoDia> resultados = service.backfill(null, null, false);
+
+        assertEquals(14, resultados.size());
+        assertEquals(LocalDate.of(2026, 11, 16), resultados.get(0).fecha());
+        assertEquals(LocalDate.of(2026, 11, 29), resultados.get(13).fecha());
+        assertTrue(resultados.stream().allMatch(dia -> dia.fecha().isBefore(LocalDate.of(2026, 11, 30))));
+    }
+
+    @Test
+    void recuperacionGeneraSoloLosDiasFaltantesDeLaVentana() {
+        PacienteClient pacienteClient = mock(PacienteClient.class);
+        SecurityClient securityClient = mock(SecurityClient.class);
+        ReporteService reporteService = mock(ReporteService.class);
+        PdfReportService pdfReportService = mock(PdfReportService.class);
+        InMemoryStorage storage = new InMemoryStorage();
+
+        when(pacienteClient.listar()).thenReturn(List.of(
+                new PacienteResumen(RUN_P, "Ana", null, null, null)));
+        when(securityClient.desencriptar(anyString())).thenReturn(null);
+        when(reporteService.obtenerBpm(anyString(), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of());
+        when(reporteService.obtenerGeo(anyString(), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of());
+        when(pdfReportService.generarBpm(anyList(), eq("Ana"), isNull(),
+                any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(new byte[]{1});
+        when(pdfReportService.generarGeolocalizacion(anyList(), eq("Ana"), isNull(),
+                any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(new byte[]{2});
+
+        ReporteAutomaticoService service = servicioConReloj(
+                pacienteClient, reporteService, pdfReportService, storage, securityClient,
+                Clock.fixed(relojFijo(), ZoneId.of("America/Santiago")), 3);
+
+        // El 28 ya existe completo; la recuperación debe generar 27 y 29.
+        service.generarDia(FECHA, false);
+        service.recuperarDiasFaltantes("prueba");
+
+        assertTrue(storage.existe("reportes/diarios/2026-11-27/manifest.json"));
+        assertTrue(storage.existe("reportes/diarios/2026-11-28/manifest.json"));
+        assertTrue(storage.existe("reportes/diarios/2026-11-29/manifest.json"));
+        verify(pacienteClient, times(3)).listar();
+    }
+
+    private Instant relojFijo() {
+        // 2026-11-30 12:00 en America/Santiago.
+        return Instant.parse("2026-11-30T15:00:00Z");
+    }
+
+    private ReporteAutomaticoService servicioConReloj(
+            PacienteClient pacienteClient,
+            ReporteService reporteService,
+            PdfReportService pdfReportService,
+            ReportStorageService storage,
+            SecurityClient securityClient,
+            Clock clock,
+            int catchupDays) {
+        return new ReporteAutomaticoService(
+                pacienteClient, reporteService, pdfReportService, storage, securityClient,
+                new ObjectMapper(), true, "reportes", 14, 90, clock, catchupDays);
     }
 
     private static class InMemoryStorage extends ReportStorageService {
