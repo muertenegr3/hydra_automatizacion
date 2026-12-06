@@ -76,13 +76,16 @@ Todos los endpoints, excepto `health`, requieren `X-API-Key` cuando `AUTOMATION_
 - `GET /api/automation/reportes/geolocalizacion/pdf?runP=...&desde=...&hasta=...`
 - `GET /api/automation/reportes/automaticos?runP=...&desde=...&hasta=...`
 - `GET /api/automation/reportes/automaticos/{fecha}/{tipo}/pdf?runP=...`
-- `POST /api/automation/reportes/automaticos/generar?fecha=YYYY-MM-DD&forzar=true`
+- `POST /api/automation/reportes/automaticos/generar?fecha=YYYY-MM-DD&forzar=true&permitirSobrescritura=true`
+- `POST /api/automation/reportes/automaticos/backfill?desde=YYYY-MM-DD&hasta=YYYY-MM-DD&forzar=false`
 
 Parámetros opcionales: `nombrePaciente` y `runVisible` (solo se usan para mostrar en el reporte; el filtro real es `runP`).
 
 Sin fechas, el rango por defecto es de los últimos 14 días. El rango máximo es de 90 días.
 
-`tipo` en la descarga automática acepta `bpm` o `geolocalizacion`. La regeneración manual usa por defecto el día anterior y no reemplaza un reporte existente salvo que se envíe `forzar=true`.
+El dashboard, la vista previa y las descargas Excel/PDF por rango leen primero los snapshots `datos.json` guardados en Supabase Storage por día y paciente. Solo para los días sin snapshot consultan las APIs de origen, de modo que los períodos históricos siguen disponibles aunque las tablas de origen se hayan purgado. La respuesta de `preview` incluye además `fuenteDatos`, `diasDesdeStorage`, `diasDesdeApi` y `diasSinRespaldo`.
+
+`tipo` en la descarga automática acepta `bpm` o `geolocalizacion`. La regeneración manual usa por defecto el día anterior y, para reemplazar un reporte ya publicado, requiere `forzar=true` y `permitirSobrescritura=true`.
 
 ## Reportes automáticos
 
@@ -90,6 +93,7 @@ Todos los días a las **02:00 de America/Santiago** se genera el reporte del dí
 
 - Un PDF de BPM por paciente.
 - Un PDF de geolocalización por paciente.
+- Un `datos.json` por paciente con las lecturas del día, usado por el dashboard histórico, la vista previa y las descargas por rango.
 - Un `manifest.json` del día con el estado de cada paciente.
 
 Si un paciente no tiene registros, se publica igual un PDF con el texto “Sin registros en el período seleccionado”. Si una API de origen falla, el PDF se genera con el estado de error registrado en el manifest.
@@ -102,6 +106,7 @@ Las APIs de origen deben estar disponibles. Si alguna está dormida o falla, el 
 
 ```text
 Pacientes/reportes/diarios/YYYY-MM-DD/manifest.json
+Pacientes/reportes/diarios/YYYY-MM-DD/{sha256(runP)}/datos.json
 Pacientes/reportes/diarios/YYYY-MM-DD/{sha256(runP)}/bpm.pdf
 Pacientes/reportes/diarios/YYYY-MM-DD/{sha256(runP)}/geolocalizacion.pdf
 ```

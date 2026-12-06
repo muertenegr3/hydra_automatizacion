@@ -135,13 +135,35 @@ public class ReporteService {
                 + ":" + item.longitud();
     }
 
+    private List<BpmItem> deduplicarBpm(List<BpmItem> items) {
+        Map<String, BpmItem> unicos = new LinkedHashMap<>();
+        for (BpmItem item : items) {
+            if (item == null || item.fecha() == null) {
+                continue;
+            }
+            unicos.putIfAbsent(claveBpm(item), item);
+        }
+        return new ArrayList<>(unicos.values());
+    }
+
+    private List<GeoItem> deduplicarGeo(List<GeoItem> items) {
+        Map<String, GeoItem> unicos = new LinkedHashMap<>();
+        for (GeoItem item : items) {
+            if (item == null || item.fechaLocal() == null) {
+                continue;
+            }
+            unicos.putIfAbsent(claveGeo(item), item);
+        }
+        return new ArrayList<>(unicos.values());
+    }
+
     public DashboardResponse dashboard(
             String runP,
             LocalDate desde,
             LocalDate hasta,
             String nombrePaciente,
             String runVisible) {
-        DatosDashboard datos = cargarDashboard(runP, desde, hasta);
+        DatosDashboard datos = cargarHistorico(runP, desde, hasta);
         GeoItem ultima = datos.geolocalizacion().isEmpty()
                 ? null
                 : datos.geolocalizacion().get(0);
@@ -164,7 +186,7 @@ public class ReporteService {
             LocalDate hasta,
             String nombrePaciente,
             String runVisible) {
-        DatosReporte datos = cargar(runP, desde, hasta);
+        DatosDashboard datos = cargarHistorico(runP, desde, hasta);
 
         List<BpmItem> bpmPreview = datos.bpm().stream().limit(previewLimit).toList();
         List<GeoItem> geoPreview = datos.geolocalizacion().stream().limit(previewLimit).toList();
@@ -173,10 +195,26 @@ public class ReporteService {
                 paciente(nombrePaciente, runVisible),
                 new Periodo(desde, hasta),
                 new BpmPreview(datos.bpm().size(), bpmPreview),
-                new GeoPreview(datos.geolocalizacion().size(), geoPreview));
+                new GeoPreview(datos.geolocalizacion().size(), geoPreview),
+                datos.fuenteDatos(),
+                datos.diasDesdeStorage(),
+                datos.diasDesdeApi(),
+                datos.diasSinRespaldo());
     }
 
-    private DatosDashboard cargarDashboard(String runP, LocalDate desde, LocalDate hasta) {
+    /**
+     * Histórico storage-first para descargas: lee los snapshots
+     * {@code datos.json} disponibles en Supabase Storage y, solo para los
+     * días sin snapshot, completa desde las APIs de origen. Así las
+     * descargas históricas siguen funcionando aunque las tablas de origen
+     * ya se hayan purgado.
+     */
+    public DatosReporte obtenerHistorico(String runP, LocalDate desde, LocalDate hasta) {
+        DatosDashboard datos = cargarHistorico(runP, desde, hasta);
+        return new DatosReporte(datos.bpm(), datos.geolocalizacion());
+    }
+
+    private DatosDashboard cargarHistorico(String runP, LocalDate desde, LocalDate hasta) {
         if (!storage.configurado()) {
             DatosReporte datos = cargar(runP, desde, hasta);
             int dias = (int) (hasta.toEpochDay() - desde.toEpochDay() + 1);
@@ -234,6 +272,9 @@ public class ReporteService {
                 log.warn("No se pudo completar dashboard desde APIs de origen; se usa solo Storage", ex);
             }
         }
+
+        bpm = deduplicarBpm(bpm);
+        geo = deduplicarGeo(geo);
 
         bpm.sort(Comparator.comparing(BpmItem::fecha, Comparator.nullsLast(Comparator.reverseOrder())));
         geo.sort(Comparator.comparing(

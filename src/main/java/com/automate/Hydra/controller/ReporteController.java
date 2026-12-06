@@ -5,6 +5,7 @@ import com.automate.Hydra.dto.DashboardResponse;
 import com.automate.Hydra.dto.GeoItem;
 import com.automate.Hydra.dto.PreviewResponse;
 import com.automate.Hydra.exception.NoDataException;
+import com.automate.Hydra.service.DatosReporte;
 import com.automate.Hydra.service.ExcelReportService;
 import com.automate.Hydra.service.PdfReportService;
 import com.automate.Hydra.service.ReporteService;
@@ -120,8 +121,14 @@ public class ReporteController {
         byte[] contenido;
         String extension;
 
+        // Histórico storage-first: las descargas de períodos antiguos se
+        // arman desde los snapshots datos.json de Storage, con respaldo
+        // en las APIs de origen solo para los días sin snapshot.
+        DatosReporte historico = reporteService.obtenerHistorico(
+                runP, rango.desde(), rango.hasta());
+
         if (tipoNormalizado.equals("bpm")) {
-            List<BpmItem> items = reporteService.obtenerBpm(runP, rango.desde(), rango.hasta());
+            List<BpmItem> items = historico.bpm();
             if (items.isEmpty()) {
                 throw new NoDataException("No hay registros de BPM en el período seleccionado");
             }
@@ -132,7 +139,7 @@ public class ReporteController {
                             items, paciente, run, rango.desde(), rango.hasta());
             extension = formatoNormalizado.equals("excel") ? "xlsx" : "pdf";
         } else {
-            List<GeoItem> items = reporteService.obtenerGeo(runP, rango.desde(), rango.hasta());
+            List<GeoItem> items = historico.geolocalizacion();
             if (items.isEmpty()) {
                 throw new NoDataException(
                         "No hay registros de geolocalización en el período seleccionado");
